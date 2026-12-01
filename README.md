@@ -4,7 +4,9 @@
 
 `Delegator.forward` sends a payload to a real loopback UDP receiver using the active lease for a destination IPv6 address. It raises `NoRoute` if the destination has no lease whose `expires` is still in the future at qualification time. Once qualified, the send is bound to the port selected at that moment and completes even if the lease expires before the socket call runs; the system never resends data whose result is unknown. A successful send reports bytes accepted by the local socket. Delivery guarantees are those of UDP.
 
-Each qualified send records its slot, token, port and process id in a `sends` table and clears the record when the socket call returns, including after a send error. SQLite writer transactions are short and never cover the UDP call, so a send that hangs blocks only its own prefix: other sites keep allocating, renewing and delivering. A prefix with an in-flight send cannot be reassigned, and a reopened database reclaims it once the sending process is confirmed dead (processes are stopped during upgrades, so no live sender is ever reaped early). Databases created by older versions open directly: the new table is created alongside the existing pool configuration, leases, ports and token identities, and WAL journaling is enabled on first open.
+Each qualified send records its slot, token, port and process id in a `sends` table and clears the record when the socket call returns, including after a send error. SQLite writer transactions are short and never cover the UDP call, so a send that hangs blocks only its own prefix: other sites keep allocating, renewing and delivering. A prefix with an in-flight send cannot be reassigned, and a reopened database reclaims it once the sending process is confirmed dead (processes are stopped during upgrades, so no live sender is ever reaped early). Databases created by older versions open directly: the new tables are created alongside the existing pool configuration, leases, ports and token identities, and WAL journaling is enabled on first open.
+
+Maintenance windows reserve aligned two-prefix blocks ahead of time through `schedule_windows` and publish their two leases atomically with `activate_window`. Window admission, ordinary allocation, renewal and activation run one shared feasibility judgement inside the same short writer transaction, so concurrent trusted processes can never commit two separately plausible changes that together break a promise. Window rows and their leases are removed once the window horizon has passed, making their ids and site tenants reusable, while tokens issued earlier stay unrenewable.
 
 The application supplies a shared nondecreasing integer clock in seconds and uses trusted tenant IDs and loopback endpoints. The pool is limited to 4,096 slots and each pool supports at most 64 concurrent `forward` calls. This is a local application data plane. It uses no kernel route changes or DHCP messages. The demo uses synthetic addresses from `2001:db8::/32`, two loopback receivers and a temporary database.
 
@@ -58,3 +60,68 @@ with tempfile.TemporaryDirectory() as tmp:
     moved = repoint_with_retry('acme', lease.token, 5001, 60)
     assert moved.token == lease.token and moved.prefix == lease.prefix
 ```
+
+## Maintenance windows: admission, activation and conflict handling
+
+A maintenance window reserves an aligned block of two ordinary-length prefixes so two UDP receivers can be brought online together. Submit windows ahead of time with `schedule_windows`. Each request carries `id`, `start`, `end`, `prefix` (`None` lets the pool choose a movable block, or a canonical CIDR one bit shorter than an ordinary lease pins a fixed block) and two `(tenant, port)` sites ordered by slot. The batch is accepted only when every existing and new promise can be delivered at once; otherwise nothing is committed and the returned `WindowConflict` tells the caller to revise the request. Identity clashes (window id or site tenant already used by an open window) and the per-pool quotas (at most six movable and 32 fixed open windows) raise the same exception, while malformed requests raise `ValueError`.
+
+Ordinary `acquire` shares the same capacity judgement: it picks the smallest free slot whose full lease still leaves every window deliverable, raises `NoPrefix` when no slot is physically free, and `WindowConflict` when free slots exist but each would break a promise. A renewal that would break a promise raises `WindowConflict` and keeps the old port and expiry; if an in-flight send also blocks the port change, `RouteBusy` keeps its original precedence.
+
+At `activate_window(id)` the two ordinary-length leases are issued atomically (or the existing ones returned on a repeated call, even after reopening the database). A movable window takes the smallest currently deliverable block that keeps every other commitment feasible. If an in-flight send temporarily occupies every otherwise-feasible block, activation raises `RouteBusy` without publishing either route; the promise stays valid and the same call can simply be retried. `WindowNotReady` means the window is unknown, not yet open or already closed.
+
+```python
+import socket
+import tempfile
+from pathlib import Path
+
+from delegation import Delegator, RouteBusy, WindowConflict, WindowNotReady
+
+now = [1000]
+with tempfile.TemporaryDirectory() as tmp:
+    # /46 delegated at /48: four slots, i.e. two aligned two-slot blocks.
+    pool = Delegator(Path(tmp) / 'windows.db', '2001:db8::/46', 48, lambda: now[0])
+    sites = [('bridge-a', 6100), ('bridge-b', 6101)]
+
+    # 1) Admission: None asks for a movable block chosen at activation.
+    try:
+        pool.schedule_windows([
+            {'id': 'bridge', 'start': 1100, 'end': 1200,
+             'prefix': None, 'sites': sites}])
+    except WindowConflict:
+        # Another open promise makes the batch undeliverable; reschedule it
+        # for a later interval or free the conflicting leases. No partial
+        # commitment was stored.
+        raise
+
+    # A long ordinary lease that would consume the only deliverable block is
+    # refused with the promise intact; a short lease before the window is fine.
+    try:
+        pool.acquire('other', 6200, 500)
+    except WindowConflict:
+        pass
+    pool.acquire('short', 6201, 50)          # expires at 1050, before 1100
+
+    # 2) Activation inside the window interval.
+    now[0] = 1100
+    try:
+        leases = pool.activate_window('bridge')
+    except WindowNotReady:
+        raise                                  # unknown id, too early or too late
+    except RouteBusy:
+        # An in-flight send still occupies every feasible block; the promise
+        # is untouched, so retry once that send returns.
+        leases = pool.activate_window('bridge')
+    assert len(leases) == 2 and all(lease.expires == 1200 for lease in leases)
+
+    # Repeating activation returns the same two tokens, also after a reopen.
+    assert [lease.token for lease in pool.activate_window('bridge')] == \
+           [lease.token for lease in leases]
+
+    # 3) Delivery uses the existing forward() against real loopback receivers.
+    with socket.socket(type=socket.SOCK_DGRAM) as receiver:
+        receiver.bind(('127.0.0.1', 6100))
+        pool.forward(leases[0].prefix.network_address + 1, b'hello')
+        assert receiver.recv(64) == b'hello'
+```
+
+Promises, window leases and ordinary leases all live in the same SQLite database and survive a process restart; reopening it reaps sends whose owning process is gone and drops windows and leases whose horizon has passed, after which their ids and site tenants may be reused.
