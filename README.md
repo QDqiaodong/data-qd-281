@@ -199,3 +199,132 @@ pool.relocate(Path(current))                  # safe no-op once already there
 
 `relocate(target, observe=callback)` optionally calls `observe('staged')` once the target candidate holds a consistent committed snapshot but before it is authorized, and `observe('published')` once the target already serves requests, even though the call has not yet returned. Neither callback holds a lock that can block business: while a `staged` callback is paused, other callers continue to commit on the old database, and those commits are caught up before authority moves. Tokens, expiries, ports, the two leases of each maintenance window, unactivated window promises and the AUTOINCREMENT token sequence all carry across unchanged, so an expired token stays stale after the move.
 
+
+## Edge publishing: `edge_routes.EdgePublisher`
+
+A finite-table edge device sits in front of the pool: it holds two rule banks `a` and `b`, only one of which participates in lookup, plus immutable public rows outside the managed region. `EdgePublisher(pool, region, device, *, installed=())` publishes a snapshot-shaped image of the pool's active leases onto that device and fences forwarding against identity reuse. The new exceptions `StaleEdgeRoute`, `EdgeInterrupted` and `EdgeCapacity` are imported from `edge_routes`; the existing `NoRoute` is re-raised from `delegation`.
+
+`region` is a canonical IPv6 CIDR inside the pool parent, aligned to pool slots and containing 1–4,096 complete slots (for a `/48` slot pool, an 8-slot region is e.g. `2001:db8::/45`). One publisher object manages exactly one region; parallel releases, controller restarts and third-party device edits are outside the supported model. `installed` is the identity tuple already published for the region when the operator attaches a configured device (`()` means the region has no routes yet). At attach the non-selected bank must be empty and every installed identity's slot must actually pass `device.lookup`; otherwise construction raises `ValueError` and touches nothing.
+
+### Device contract
+
+The injected device (an in-process double in tests, a real controller behind the same methods in production) exposes:
+
+- `device.capacity` — hard total row limit, 1–4,096, counting **both banks and the public rows, including the unselected bank**.
+- `device.read() -> (selected, rows)` where each row is `(bank, prefix, allow)` and public rows have `bank=None`.
+- `device.lookup(canonical_ipv6_string) -> bool` — longest-prefix match over the selected bank plus the public rows; no match is deny. A more specific deny overrides a broader allow. Bank CIDRs are canonical, lie inside the region and are no longer than a slot prefix.
+- `device.put(bank, prefix, allow)`, `device.erase(bank, prefix)`, `device.select(bank)` — each call changes exactly one row or the selected bank. A call that raises `OSError` may have applied completely or not at all; afterwards `read()` and `lookup()` report the real state.
+
+The publisher plans a minimal precise allow/deny rule set for the image's slot set with a trie dynamic program (aggregate positive blocks and broad-allow-plus-specific-deny mixes are both considered), then migrates by preparing those rows in the currently unselected bank (writes there do not affect lookup), switching selection in one operation, and erasing the previous bank's residual rows. Common slots stay reachable throughout; slots in neither the old nor the target image never become reachable; target-new slots once opened are never withdrawn and old-only slots once revoked are never reopened. Every `publish` starts from `read()`, so a retry converges from reality instead of replaying assumed effects.
+
+### Minimal runnable example
+
+The following standalone script uses an in-process device and a real loopback UDP receiver; the same code is also runnable as `python3 -B edge_demo.py`:
+
+```python
+import ipaddress
+import socket
+import tempfile
+from pathlib import Path
+
+from delegation import Delegator
+from edge_routes import EdgePublisher, StaleEdgeRoute
+
+
+class Device:
+    capacity = 8
+
+    def __init__(self):
+        self.selected = 'a'
+        self.banks = {'a': {}, 'b': {}}
+        self.public = [('2001:db9::/64', True)]  # outside the region
+
+    def read(self):
+        rows = [(None, p, a) for p, a in self.public]
+        rows += [(b, p, a) for b in ('a', 'b')
+                 for p, a in self.banks[b].items()]
+        return self.selected, rows
+
+    def lookup(self, destination):
+        addr = ipaddress.IPv6Address(destination)
+        best = None
+        for prefix, allow in self.public + list(self.banks[self.selected].items()):
+            net = ipaddress.IPv6Network(prefix, strict=False)
+            if addr in net and (best is None or net.prefixlen > best[0]):
+                best = (net.prefixlen, allow)
+        return bool(best[1]) if best else False
+
+    def put(self, bank, prefix, allow):
+        self.banks[bank][prefix] = allow
+
+    def erase(self, bank, prefix):
+        self.banks[bank].pop(prefix, None)
+
+    def select(self, bank):
+        self.selected = bank
+
+
+now = [1000]
+with tempfile.TemporaryDirectory() as tmp:
+    pool = Delegator(Path(tmp) / 'pool.db', '2001:db8::/45', 48, lambda: now[0])
+    with socket.socket(type=socket.SOCK_DGRAM) as recv:
+        recv.bind(('127.0.0.1', 0))
+        recv.settimeout(2)
+        lease = pool.acquire('site-a', recv.getsockname()[1], 300)
+
+        device = Device()
+        device.banks['a']['2001:db8::/47'] = True  # one rule for slots 0-1
+        edge = EdgePublisher(
+            pool, '2001:db8::/45', device,
+            installed=[('2001:db8::/48', 'ordinary', lease.token)])
+
+        edge.forward('2001:db8::1', b'hello')     # device hit + identity claim
+        assert recv.recv(64) == b'hello'
+
+        image = edge.snapshot()                    # one consistent DB point
+        edge.publish(image)                        # converges the device to image
+
+        now[0] = 1400                              # lease has expired
+        try:
+            edge.forward('2001:db8::1', b'late')   # old device rule still hits
+        except StaleEdgeRoute:
+            pass                                   # nothing is sent to the site
+        else:
+            raise AssertionError('stale identity was not fenced')
+```
+
+`snapshot()` returns an immutable tuple of `(canonical_slot_prefix, kind, token)` sorted by prefix address, containing only `expires > now` published ordinary and window leases from the pool's current authoritative database; unactivated window promises never appear, and a managed pool follows its control entry after a relocation. `publish(image)` accepts any sequence of at most 4,096 such items (a snapshot, or an image whose entries have since gone stale); malformed region/image data raises `ValueError` before any device call and returns `None` on success.
+
+### Insufficient device margin: `EdgeCapacity`
+
+Before issuing a mutation the publisher checks the migration peak — public rows plus the current selected bank plus the target rule set being prepared in the other bank — against `device.capacity`. If the guaranteed swap cannot fit, it raises `EdgeCapacity` **before the first `put`/`erase`/`select`**, so the device keeps the current image and no change is executed. A compact precise representation matters here: for a 16-slot region whose target is slots `0–6` and `12–13`, four positive CIDR rows (or a whole-region allow plus four exception rows) need five writable rows alongside the old route, while the mix `allow 2001:db8::/45`, `deny 2001:db8:7::/48`, `allow 2001:db8:c::/47` is only three rows and fits a five-row device (one public row included). Handle `EdgeCapacity` by revising the target/rule plan or enlarging the device; the previous forwarding state remains intact.
+
+```python
+try:
+    edge.publish(image)
+except EdgeCapacity:
+    current = device.read()          # unchanged; keep serving the old image
+    ...                              # compact the representation or add rows
+```
+
+### Unknown command result: `EdgeInterrupted` and same-image retry
+
+Any `OSError` from a device call is wrapped as `EdgeInterrupted`. The command may already have taken effect — the acceptance fault injects a lost reply exactly when the first new slot becomes reachable, and the command is left hung after its effect while forwarding proceeds. Retry the **same image**; do not switch images between attempts. The retry reads the actual state, keeps every change that already applied, completes only the missing edits and cleans residual rows from the unselected bank, so operation counts stay within the compact-expansion budget (`log2(N) + 1` changes for the power-of-two `N`-slot expansion).
+
+```python
+while True:
+    try:
+        edge.publish(image)
+        break
+    except EdgeInterrupted:
+        selected, rows = device.read()   # observe real convergence if desired
+        continue                        # idempotent retry of the same image
+```
+
+Already-effective target-only routes keep working even before the retry succeeds: `forward` qualifies a slot opened by an interrupted/in-flight publish with that image's target identity, while shared slots keep the previous identity until the publish converges. A first command lost *before* execution is likewise handled: the retry simply performs the whole plan.
+
+### How a stale snapshot changes forwarding
+
+`EdgePublisher.forward(destination, payload)` first maps the address to its region slot and consults the **real** `device.lookup`; a destination outside the region or a lookup miss raises the existing `NoRoute`. It then resolves the slot's published identity and performs **one** short writer transaction that checks all three facts together — the matching table for `kind` (`leases` for `ordinary`, `window_leases` for `window`), the numeric `token`, and `expires > now` — and inserts the `sends` occupancy row. A mismatch raises `StaleEdgeRoute` without any UDP send; matching is never reduced to the numeric ticket, so an expired `ordinary#1` and a live `window#1` on the same reused slot are distinct identities and the old packet cannot reach the new window site. The send then runs outside the database lock using the port captured by the claim (it still completes if the lease expires first), the `sends` row is deleted in a `finally` cleanup, and send errors release the occupancy exactly as in `Delegator.forward`. A send held just before the local UDP call therefore still makes a same-token port change raise `RouteBusy` until the send returns; the in-flight payload reaches only the originally claimed port, and a later repoint directs new payloads to the new port.
+
+The edge scenarios are covered by `test_edge_routes.py` (managed-pool takeover with a reachability-based lost reply, the N=8/N=4096 compact expansion budgets, mixed allow/deny coverage, capacity refusal and the RouteBusy repoint path); the full suite runs with `python3 -B -m unittest`.
