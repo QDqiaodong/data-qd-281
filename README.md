@@ -125,3 +125,77 @@ with tempfile.TemporaryDirectory() as tmp:
 ```
 
 Promises, window leases and ordinary leases all live in the same SQLite database and survive a process restart; reopening it reaps sends whose owning process is gone and drops windows and leases whose horizon has passed, after which their ids and site tenants may be reused.
+
+## Managed storage: adopting a pool and relocating its data directory
+
+A pool normally opens through the single database path passed to the constructor. To move that database between two local data directories while the pool keeps issuing prefixes, admitting windows and delivering UDP, construct the pool with an additional keyword-only `control` path. The control file is a small fixed SQLite database that names the pool's current authoritative database; every managed process re-resolves that name on each writer turn, so a takeover takes effect without restarting or reconfiguring any business object.
+
+First stop the old single-database callers, then adopt the database they left behind. The adoption adds a management marker and a change log to that file and creates the control entry. Once a database is managed it can only be opened through its control entry: pointing a plain constructor (or any other control entry) at one of its physical files raises `ManagedStorage`. An old, never-adopted database still opens directly.
+
+```python
+import tempfile
+from pathlib import Path
+
+from delegation import Delegator, ManagedStorage, StorageBusy
+
+with tempfile.TemporaryDirectory() as old, tempfile.TemporaryDirectory() as new:
+    source = Path(old) / 'pool.db'
+    control = Path(old) / 'control.db'
+    target = Path(new) / 'pool.db'
+
+    # A pool created with the old single-database interface.
+    pool = Delegator(source, '2001:db8::/46', 48, lambda: 100)
+    lease = pool.acquire('office', 5000, 60)
+
+    # Adopt it.  After this, the positional path is only the original database
+    # used to build the entry; later constructions ignore it and follow control.
+    managed = Delegator(source, '2001:db8::/46', 48, lambda: 100,
+                        control=control)
+    try:
+        Delegator(source, '2001:db8::/46', 48, lambda: 100)   # direct open
+    except ManagedStorage:
+        pass  # a managed physical file must go through its control entry
+
+    # Business keeps running while the candidate is built and caught up.
+    result = managed.relocate(target)
+    assert result == str(target) == managed.storage_path()
+
+    # The old directory can now be unmounted; existing and reopened objects
+    # already use the target.  The original lease token stays valid.
+    reopened = Delegator(source, '2001:db8::/46', 48, lambda: 100,
+                         control=control)
+    assert reopened.storage_path() == str(target)
+    reopened.acquire('office', 5001, 60, token=lease.token)
+```
+
+### Recognizing `StorageBusy` and retrying
+
+Only one relocation runs per pool at a time, and the candidate must accept a write transaction for the final, tiny catch-up. If another relocation is already running, or a separate process holds a write transaction on the candidate, `relocate` raises `StorageBusy` within two seconds without making other processes wait: they keep leasing and forwarding on the current database. The source stays authoritative and every commit already made on it remains in force. Retry the same target; the prepared candidate is reused and only the rows that changed while it was staged are copied. A retry against the database already in authority simply reports the current path.
+
+```python
+while True:
+    try:
+        new_path = managed.relocate(target)
+        break
+    except StorageBusy:
+        time.sleep(0.05)   # another relocation, or a candidate write lock
+```
+
+Bad target types, relative or symlinked paths, and an unrelated existing file raise `ValueError`; a foreign pool's managed file raises `ManagedStorage`. Calling `relocate` on a pool that was never constructed with a `control` entry also raises `ValueError`.
+
+### When the old directory can be unmounted, and what to do on an unknown result
+
+`relocate` returns only after the target is authoritative for every process using the control entry. Until that return (or a `StorageBusy`/other error), keep the old data directory mounted: the source database is still serving. After a successful return the source directory is no longer needed and may be moved away or unmounted; in-flight UDP sends finish on their already-selected loopback ports and release their occupancy through the new database, so they never require the source directory to remain reachable.
+
+If the calling process dies or the result of a `relocate` call is otherwise unknown, do not guess from the local return value. Open the pool through the same control entry and ask for the authoritative path; then retry against that path. The retry is idempotent: if the authority flip already happened it finalizes the entry and reports the target, otherwise it continues or restarts the takeover using the pool's single retained candidate.
+
+```python
+pool = Delegator(source, '2001:db8::/46', 48, lambda: 100, control=control)
+current = pool.storage_path()                 # where authority is right now
+pool.relocate(Path(current))                  # safe no-op once already there
+```
+
+### Observation points
+
+`relocate(target, observe=callback)` optionally calls `observe('staged')` once the target candidate holds a consistent committed snapshot but before it is authorized, and `observe('published')` once the target already serves requests, even though the call has not yet returned. Neither callback holds a lock that can block business: while a `staged` callback is paused, other callers continue to commit on the old database, and those commits are caught up before authority moves. Tokens, expiries, ports, the two leases of each maintenance window, unactivated window promises and the AUTOINCREMENT token sequence all carry across unchanged, so an expired token stays stale after the move.
+

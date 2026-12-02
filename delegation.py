@@ -13,14 +13,27 @@ other commitment).  Ordinary leases, renewals, window admission and window
 activation all share one feasibility judgement inside the same short writer
 transaction, so two separately plausible commits can never together break a
 promise.
+
+A pool may additionally be *managed*: when constructed with a ``control``
+path, a fixed control file points at the pool's current authoritative SQLite
+database and ``relocate`` can move that authority between two local data
+directories while every business process keeps serving.  A managed database
+can only ever be opened through its control entry; pointing a plain
+constructor at one of its physical files raises ``ManagedStorage``.
 """
 import ipaddress
 import os
+import secrets
 import socket
 import sqlite3
 import time
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - the deployment target is POSIX
+    fcntl = None
 
 
 class NoPrefix(Exception):
@@ -47,6 +60,25 @@ class WindowNotReady(Exception):
     """The window is unknown, not yet open or already closed."""
 
 
+class ManagedStorage(Exception):
+    """A managed pool's physical database was opened without its control file."""
+
+
+class StorageBusy(Exception):
+    """A takeover is already running, or the candidate database is write-locked."""
+
+
+# Tables carrying pool state that a relocation must copy.  Each tuple is
+# (table, primary-key column, other columns...).
+_DATA_TABLES = (
+    ('leases', 'token', ('tenant', 'slot', 'port', 'expires')),
+    ('sends', 'id', ('slot', 'token', 'port', 'pid')),
+    ('windows', 'id', ('start', 'end', 'block', 'fixed', 'activated',
+                       'site0', 'port0', 'site1', 'port1')),
+    ('window_leases', 'token', ('window_id', 'slot', 'tenant', 'port', 'expires')),
+)
+
+
 @dataclass(frozen=True)
 class Lease:
     token: int
@@ -66,7 +98,7 @@ class Delegator:
     _MAX_BATCH = 38
     _MAX_NAME = 128
 
-    def __init__(self, path, parent, length, clock):
+    def __init__(self, path, parent, length, clock, *, control=None):
         self.path = str(path)
         self.parent = ipaddress.IPv6Network(parent)
         if not self.parent.prefixlen <= length <= min(128, self.parent.prefixlen + 12):
@@ -74,10 +106,17 @@ class Delegator:
         self.length = length
         self.prefixes = tuple(self.parent.subnets(new_prefix=length))
         self.clock = clock
+        self.control = self._canonical(control) if control is not None else None
+        if self.control is None:
+            self._reject_managed_file(self.path)
+        self.pool_id = None
+        if self.control is not None:
+            self._init_managed()
         with self._writer() as db:
-            db.execute('CREATE TABLE IF NOT EXISTS pool (singleton INTEGER PRIMARY KEY, config TEXT)')
-            db.execute('INSERT OR IGNORE INTO pool VALUES (1, ?)', (f'{self.parent}:{length}',))
-            if db.execute('SELECT config FROM pool WHERE singleton=1').fetchone()[0] != f'{self.parent}:{length}':
+            if self.control is None:
+                db.execute('CREATE TABLE IF NOT EXISTS pool (singleton INTEGER PRIMARY KEY, config TEXT)')
+                db.execute('INSERT OR IGNORE INTO pool VALUES (1, ?)', (self._config(),))
+            if db.execute('SELECT config FROM pool WHERE singleton=1').fetchone()[0] != self._config():
                 raise ValueError('different prefix pool configuration')
             db.execute('CREATE TABLE IF NOT EXISTS leases (token INTEGER PRIMARY KEY AUTOINCREMENT, '
                        'tenant TEXT UNIQUE NOT NULL, slot INTEGER UNIQUE NOT NULL, '
@@ -108,31 +147,149 @@ class Delegator:
             self._reap_dead_sends(db)
             self._expire(db, self.clock())
 
-    def _open(self):
-        # WAL lets several trusted processes (and threads within one process)
-        # take short writer turns instead of racing on a single rollback
-        # journal; the setting persists inside the database file and is
-        # harmless for databases created by older versions.  busy_timeout lets
-        # the SQLite lock manager wait inside C for a held writer lock, so
-        # contention is absorbed before a Python-level retry is even needed.
-        last_error = None
-        for _ in range(self._LOCK_RETRIES):
-            connection = sqlite3.connect(self.path, timeout=10)
+    # ------------------------------------------------------------------
+    # Managed storage: control entry, change log and relocation
+    # ------------------------------------------------------------------
+
+    def _config(self):
+        return f'{self.parent}:{self.length}'
+
+    @staticmethod
+    def _canonical(path):
+        """Absolute, symlink-free canonical path for managed storage."""
+        if isinstance(path, os.PathLike):
+            path = os.fspath(path)
+        if not isinstance(path, str):
+            raise ValueError('managed storage paths must be string paths')
+        absolute = os.path.abspath(path)
+        real = os.path.realpath(absolute)
+        if real != absolute:
+            raise ValueError('managed storage paths must be absolute and free of symlinks')
+        return absolute
+
+    @staticmethod
+    def _reject_managed_file(path):
+        """A plain constructor may never open a database that a pool manages."""
+        if not os.path.exists(path):
+            return
+        try:
+            probe = sqlite3.connect(f'file:{path}?mode=ro', uri=True)
+        except sqlite3.OperationalError:
+            # Not a usable SQLite file: let normal construction report it.
+            return
+        try:
+            row = probe.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='storage_meta'").fetchone()
+            if row is not None:
+                raise ManagedStorage(path)
+        except sqlite3.DatabaseError:
+            # A corrupt or non-SQLite file falls through to normal opening.
+            pass
+        finally:
+            probe.close()
+
+    def _control_connect(self, timeout=10.0):
+        connection = sqlite3.connect(self.control, timeout=timeout)
+        connection.execute(f'PRAGMA busy_timeout={int(timeout * 1000)}')
+        return connection
+
+    def _read_state(self, control):
+        row = control.execute(
+            'SELECT pool_id, current_path, target_path, state, sync_seq '
+            'FROM control').fetchone()
+        return {'pool_id': row[0], 'current_path': row[1], 'target_path': row[2],
+                'state': row[3], 'sync_seq': row[4]}
+
+    def _init_managed(self):
+        """Open (or adopt this pool into) the fixed control entry."""
+        fresh = not os.path.exists(self.control)
+        parent_dir = os.path.dirname(self.control)
+        if not parent_dir or not os.path.isdir(parent_dir):
+            raise ValueError('control file directory does not exist')
+        if fresh:
+            os.makedirs(parent_dir, exist_ok=True)
+        control = self._control_connect(timeout=1.5)
+        try:
+            if fresh:
+                self._adopt_source(control)
+                return
+            control.execute('BEGIN IMMEDIATE')
             try:
-                connection.execute('PRAGMA busy_timeout=10000')
-                connection.execute('PRAGMA journal_mode=WAL')
-                return connection
-            except sqlite3.OperationalError as exc:
-                connection.close()
-                last_error = exc
-                if 'locked' not in str(exc):
-                    raise
-                time.sleep(0.02)
-        raise last_error
+                state = self._read_state(control)
+                self.pool_id = state['pool_id']
+                current = state['target_path'] if state['state'] == 'published' \
+                    else state['current_path']
+                self.path = current
+                self._check_remote_config(control, current)
+                control.commit()
+            except BaseException:
+                control.rollback()
+                raise
+        finally:
+            control.close()
+
+    def _adopt_source(self, control):
+        """Bring an existing, directly created pool database under management."""
+        source = self._canonical(self.path)
+        self._reject_managed_file(source)
+        if not os.path.exists(source):
+            raise ValueError('first managed construction needs the original database at path')
+        if source == self.control:
+            raise ValueError('control file and pool database must be distinct files')
+        pool_id = secrets.token_hex(16)
+        control.execute('PRAGMA journal_mode=WAL')
+        control.execute('CREATE TABLE control (singleton INTEGER PRIMARY KEY CHECK (singleton=1), '
+                        'config TEXT NOT NULL, pool_id TEXT NOT NULL, current_path TEXT NOT NULL, '
+                        'target_path TEXT, state TEXT NOT NULL, sync_seq INTEGER NOT NULL)')
+        control.execute('INSERT INTO control VALUES (1,?,?,?,NULL,?,0)',
+                        (self._config(), pool_id, source, 'idle'))
+        # Add the managed markers and change log in one short source writer
+        # turn; callers that used the old single-database interface have been
+        # stopped before adoption.
+        self.path = source
+        with self._writer_unmanaged(source) as db:
+            self._install_managed_schema(db, pool_id, authoritative=1)
+        control.commit()
+        self.pool_id = pool_id
+
+    def _install_managed_schema(self, db, pool_id, authoritative):
+        db.execute('CREATE TABLE IF NOT EXISTS storage_meta (singleton INTEGER PRIMARY KEY '
+                   'CHECK (singleton=1), pool_id TEXT NOT NULL, authoritative INTEGER NOT NULL)')
+        db.execute('INSERT OR REPLACE INTO storage_meta VALUES (1,?,?)',
+                   (pool_id, authoritative))
+        db.execute('CREATE TABLE IF NOT EXISTS storage_changes (seq INTEGER PRIMARY KEY AUTOINCREMENT, '
+                   'table_name TEXT NOT NULL, key TEXT NOT NULL)')
+        for table, key, columns in _DATA_TABLES:
+            for event in ('INSERT', 'UPDATE', 'DELETE'):
+                name = f'trg_{table}_{event.lower()}'
+                key_expr = f'NEW.{key}' if event != 'DELETE' else f'OLD.{key}'
+                db.execute(
+                    f'CREATE TRIGGER IF NOT EXISTS {name} AFTER {event} ON {table} '
+                    f'BEGIN INSERT INTO storage_changes(table_name,key) '
+                    f"VALUES ('{table}', CAST({key_expr} AS TEXT)); END")
+
+    def _check_remote_config(self, control, path):
+        connection = sqlite3.connect(f'file:{path}?mode=ro', uri=True)
+        try:
+            config = connection.execute('SELECT config FROM pool WHERE singleton=1').fetchone()
+            stored = config[0] if config else None
+            if stored != self._config():
+                raise ValueError('different prefix pool configuration')
+            meta = connection.execute('SELECT pool_id FROM storage_meta WHERE singleton=1').fetchone()
+        except sqlite3.OperationalError as exc:
+            if 'no such table' in str(exc):
+                raise ManagedStorage(path) from exc
+            raise
+        finally:
+            connection.close()
+        if meta is None or meta[0] != self.pool_id:
+            # A physical file with full pool data but a different (or absent)
+            # management identity never belongs to this control entry.
+            raise ManagedStorage(path)
 
     @contextmanager
-    def _writer(self):
-        connection = self._open()
+    def _writer_unmanaged(self, path):
+        connection = self._open_at(path)
         try:
             for attempt in range(self._LOCK_RETRIES):
                 try:
@@ -150,6 +307,456 @@ class Delegator:
             connection.commit()
         finally:
             connection.close()
+
+    def _open_at(self, path):
+        # WAL lets several trusted processes (and threads within one process)
+        # take short writer turns instead of racing on a single rollback
+        # journal; the setting persists inside the database file and is
+        # harmless for databases created by older versions.  busy_timeout lets
+        # the SQLite lock manager wait inside C for a held writer lock, so
+        # contention is absorbed before a Python-level retry is even needed.
+        last_error = None
+        for _ in range(self._LOCK_RETRIES):
+            connection = sqlite3.connect(path, timeout=10)
+            try:
+                connection.execute('PRAGMA busy_timeout=10000')
+                connection.execute('PRAGMA journal_mode=WAL')
+                return connection
+            except sqlite3.OperationalError as exc:
+                connection.close()
+                last_error = exc
+                if 'locked' not in str(exc):
+                    raise
+                time.sleep(0.02)
+        raise last_error
+
+    def _open(self):
+        if self.control is None:
+            return self._open_at(self.path)
+        # Managed pools re-resolve the authoritative database on every writer
+        # turn: a takeover by another process takes effect without reopening.
+        control = self._control_connect()
+        try:
+            state = self._read_state(control)
+            path = state['target_path'] if state['state'] == 'published' else state['current_path']
+        finally:
+            control.close()
+        self.path = path
+        return self._open_at(path)
+
+    @contextmanager
+    def _writer(self):
+        if self.control is None:
+            with self._writer_unmanaged(self.path) as db:
+                yield db
+            return
+        # Fence loop: if the takeover point moves while this turn is waiting
+        # for a writer lock, reopen against the new authoritative database and
+        # run the whole judgement again there.  A demoted source refuses the
+        # commit via the authoritative flag, so no business write can land on
+        # a database that has already lost authority.
+        for _ in range(self._LOCK_RETRIES):
+            control = self._control_connect()
+            try:
+                state = self._read_state(control)
+            finally:
+                control.close()
+            path = state['target_path'] if state['state'] == 'published' else state['current_path']
+            self.path = path
+            connection = self._open_at(path)
+            try:
+                for attempt in range(self._LOCK_RETRIES):
+                    try:
+                        connection.execute('BEGIN IMMEDIATE')
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if 'locked' not in str(exc) or attempt == self._LOCK_RETRIES - 1:
+                            raise
+                        time.sleep(0.02)
+                try:
+                    authoritative = connection.execute(
+                        'SELECT authoritative FROM storage_meta WHERE singleton=1').fetchone()[0]
+                    if not authoritative:
+                        connection.rollback()
+                        continue
+                    yield connection
+                except BaseException:
+                    connection.rollback()
+                    raise
+                connection.commit()
+                return
+            finally:
+                connection.close()
+        raise StorageBusy('storage changed repeatedly while waiting for the writer lock')
+
+    def storage_path(self):
+        """Absolute path of the database authoritative for this pool now."""
+        if self.control is None:
+            return self._canonical(self.path)
+        state = self._control_state()
+        path = state['target_path'] if state['state'] == 'published' \
+            else state['current_path']
+        self.path = path
+        return path
+
+    def _control_state(self):
+        control = self._control_connect()
+        try:
+            return self._read_state(control)
+        finally:
+            control.close()
+
+    def relocate(self, target, *, observe=None):
+        """Move pool authority from the current database to ``target``.
+
+        Business keeps running on the source throughout the copy.  On success
+        the target's absolute path is returned; the source directory can then
+        be unmounted.  ``observe('staged')`` pauses after the candidate has a
+        consistent committed snapshot but before authority moves;
+        ``observe('published')`` pauses once the target already serves every
+        process, before this call returns.
+        """
+        if self.control is None:
+            raise ValueError('relocate requires a managed pool (construct with control=...)')
+        if observe is not None and not callable(observe):
+            raise ValueError('observe must be a callable or None')
+        target = self._canonical_target(target)
+        # A retry against the database already in authority is an idempotent
+        # report of the current path.  A takeover whose process died between
+        # the authority flip and the bookkeeping collapse leaves the control
+        # entry in 'published'; that still needs finalizing below, so the
+        # shortcut only applies once the entry is back to idle.
+        if self._control_state()['state'] == 'idle' and \
+                target == self.storage_path():
+            return target
+        target = self._validate_target(target)
+
+        # The sidecar lock serializes relocations without ever taking a
+        # SQLite writer lock, so it never blocks ordinary business turns.
+        with self._relocation_lock() as held:
+            if not held:
+                raise StorageBusy('another relocation is already running for this pool')
+            control = self._control_connect(timeout=1.5)
+            try:
+                control.execute('BEGIN IMMEDIATE')
+                try:
+                    state = self._read_state(control)
+                    self.pool_id = state['pool_id']
+                    source = state['current_path']
+                    # Retry after an interrupted publish: authority is already
+                    # on the target; finish the bookkeeping and report it.
+                    if state['state'] == 'published':
+                        if target != state['target_path']:
+                            raise ValueError('a different takeover is already published')
+                        self._finish_publish(control, state)
+                        control.commit()
+                        self.path = target
+                        return target
+                    if state['state'] == 'staged' and state['target_path'] != target:
+                        raise StorageBusy('another relocation candidate is staged for this pool')
+                    if target == source:
+                        raise ValueError('target is the current authoritative database')
+                    candidate = state['state'] == 'staged'
+                except BaseException:
+                    control.rollback()
+                    raise
+                if not candidate:
+                    # The long copy runs outside any control or source writer
+                    # transaction; business commits continue meanwhile.
+                    control.commit()
+                    control.close()
+                    self._build_candidate(source, target)
+                    control = self._control_connect(timeout=1.5)
+                    control.execute('BEGIN IMMEDIATE')
+                    try:
+                        state = self._read_state(control)
+                        if state['state'] != 'idle' or state['current_path'] != source:
+                            raise StorageBusy('pool authority moved while the candidate was built')
+                        watermark = self._max_change_seq(source)
+                        control.execute(
+                            "UPDATE control SET target_path=?, state='staged', sync_seq=?",
+                            (target, watermark))
+                        control.commit()
+                        state = self._read_state(control)
+                    except BaseException:
+                        control.rollback()
+                        raise
+                # No control transaction may stay open across the staged
+                # pause: business processes construct and commit meanwhile.
+                control.commit()
+                if observe is not None:
+                    observe('staged')
+            finally:
+                control.close()
+
+            return self._publish(target, observe)
+
+    @contextmanager
+    def _relocation_lock(self):
+        lock_path = self.control + '.relock'
+        lock_file = open(lock_path, 'a+')
+        try:
+            try:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield False
+                return
+            yield True
+        finally:
+            lock_file.close()
+
+    def _canonical_target(self, target):
+        try:
+            return self._canonical(target)
+        except (TypeError, ValueError, OSError) as exc:
+            raise ValueError('relocate target must be an absolute path without symlinks') from exc
+
+    def _validate_target(self, target):
+        if target == self.control:
+            raise ValueError('target must not be the control file')
+        directory = os.path.dirname(target)
+        if not directory or not os.path.isdir(directory):
+            raise ValueError('relocate target directory does not exist')
+        if os.path.exists(target):
+            if not os.path.isfile(target):
+                raise ValueError('relocate target exists and is not a file')
+            control = self._control_connect()
+            try:
+                state = self._read_state(control)
+            finally:
+                control.close()
+            if target != state.get('target_path'):
+                # Identify a foreign managed pool distinctly from a stray file.
+                self._reject_managed_file(target)
+                raise ValueError('relocate target is an unrelated existing file')
+            # This is the pool's own candidate.  A still-staged candidate must
+            # be preserved across a StorageBusy retry; only a leftover from an
+            # earlier, abandoned (idle) attempt is rebuilt, and that cleanup
+            # happens in _build_candidate once the state is known.
+        return target
+
+    def _build_candidate(self, source, target):
+        """Full consistent snapshot of the source into a fresh target file."""
+        for suffix in ('', '-wal', '-shm', '-journal'):
+            leftover = target + suffix
+            if os.path.exists(leftover):
+                if not os.path.isfile(leftover):
+                    raise ValueError('relocate target path is occupied')
+                os.unlink(leftover)
+        source_db = self._open_at(source)
+        try:
+            target_db = sqlite3.connect(target, timeout=1.5)
+            try:
+                target_db.execute('PRAGMA busy_timeout=1500')
+                # One online backup step: ordinary writer turns keep landing on
+                # the source while the pages are streamed.  The backup API uses
+                # ordinary file reads and writes, no mmap or copy offload.
+                source_db.backup(target_db)
+                target_db.execute('PRAGMA journal_mode=WAL')
+                target_db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+                target_db.execute('UPDATE storage_meta SET authoritative=0 WHERE singleton=1')
+                target_db.commit()
+            finally:
+                target_db.close()
+        finally:
+            source_db.close()
+
+    @staticmethod
+    def _max_change_seq(path):
+        connection = sqlite3.connect(f'file:{path}?mode=ro', uri=True)
+        try:
+            row = connection.execute('SELECT COALESCE(MAX(seq),0) FROM storage_changes').fetchone()
+            return row[0]
+        finally:
+            connection.close()
+
+    def _open_ready_candidate(self, target):
+        """Open a write transaction on the candidate, tolerating transient WAL.
+
+        A separate process that held a write lock leaves a brief WAL recovery
+        window when it exits; a connection opened in that window can parse the
+        main file before the recovered WAL makes the copied schema visible.
+        Reopening a fresh connection after a short pause lands past the window.
+        A genuinely held write lock still reports ``StorageBusy`` inside the
+        two-second budget because each attempt waits only on its own timeout.
+        The internal deadline is capped below two seconds so the surrounding
+        control transactions and process scheduling cannot push the total past
+        the limit.
+        """
+        deadline = time.monotonic() + 1.6
+        last_locked = None
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if last_locked is not None:
+                    raise StorageBusy('candidate database is locked by another writer')
+                raise StorageBusy('candidate database did not become ready')
+            wait = min(0.4, max(0.05, remaining))
+            connection = sqlite3.connect(target, timeout=wait)
+            connection.execute(f'PRAGMA busy_timeout={int(wait * 1000)}')
+            try:
+                connection.execute('BEGIN IMMEDIATE')
+                # The schema marker proves the recovered WAL is visible; the
+                # transaction stays open for the caller's delta application.
+                connection.execute(
+                    'SELECT 1 FROM storage_meta WHERE singleton=1').fetchone()
+                return connection
+            except sqlite3.OperationalError as exc:
+                connection.close()
+                if 'locked' in str(exc):
+                    last_locked = exc
+                    # Retry while budget remains; a persistent lock surfaces as
+                    # StorageBusy rather than a long block.
+                    time.sleep(0.02)
+                    continue
+                if 'no such table' in str(exc):
+                    # Transient mid-recovery view; reopen a fresh connection.
+                    time.sleep(0.02)
+                    continue
+                raise
+
+    def _publish(self, target, observe):
+        """Drain the final delta and atomically move authority to the target."""
+        control = self._control_connect(timeout=1.5)
+        try:
+            control.execute('BEGIN IMMEDIATE')
+            try:
+                state = self._read_state(control)
+                source = state['current_path']
+                if state['state'] == 'published':
+                    if target != state['target_path']:
+                        raise ValueError('a different takeover is already published')
+                    self._finish_publish(control, state)
+                    control.commit()
+                    self.path = target
+                    return target
+                if state['state'] != 'staged' or state['target_path'] != target:
+                    raise StorageBusy('relocation state changed; retry the takeover')
+                watermark = state['sync_seq']
+
+                # Open the candidate and wait out the short WAL recovery window
+                # that follows a lock holder's process exit.  Each attempt is a
+                # fresh connection; the whole readiness wait plus the lock wait
+                # stays inside the two-second StorageBusy budget.
+                target_db = self._open_ready_candidate(target)
+                try:
+                    # Final delta under the source writer lock: the only moment
+                    # business commits briefly queue, moving just the last rows.
+                    # A bounded timeout keeps the whole takeover handoff inside
+                    # the two-second StorageBusy budget even if a business
+                    # writer momentarily holds the source.
+                    source_db = sqlite3.connect(source, timeout=1.5)
+                    source_db.execute('PRAGMA busy_timeout=1500')
+                    source_db.execute('PRAGMA journal_mode=WAL')
+                    try:
+                        try:
+                            source_db.execute('BEGIN IMMEDIATE')
+                        except sqlite3.OperationalError as exc:
+                            if 'locked' in str(exc):
+                                target_db.rollback()
+                                raise StorageBusy('source database is busy') from exc
+                            raise
+                        try:
+                            latest = self._apply_delta(source_db, target_db, watermark)
+                            target_db.execute(
+                                'UPDATE storage_meta SET authoritative=1 WHERE singleton=1')
+                            source_db.execute(
+                                'UPDATE storage_meta SET authoritative=0 WHERE singleton=1')
+                            target_db.commit()
+                            source_db.commit()
+                        except BaseException:
+                            target_db.rollback()
+                            source_db.rollback()
+                            raise
+                    finally:
+                        source_db.close()
+                finally:
+                    target_db.close()
+
+                control.execute(
+                    "UPDATE control SET state='published', sync_seq=?", (latest,))
+                control.commit()
+            except BaseException:
+                control.rollback()
+                raise
+        finally:
+            control.close()
+
+        # Authority is already on the target for every process; even if the
+        # process dies (or pauses here) before returning, new and existing
+        # business objects follow the control entry to the new database.  No
+        # lock that can block business is held while observing.  Each relocate
+        # call owns its own observer, so a fresh call always reaches both
+        # stages once; the early idempotent return covers a same-target retry
+        # of an already-finished takeover without re-notifying.
+        if observe is not None:
+            observe('published')
+
+        control = self._control_connect(timeout=1.5)
+        try:
+            control.execute('BEGIN IMMEDIATE')
+            try:
+                state = self._read_state(control)
+                self._finish_publish(control, state)
+                control.commit()
+            except BaseException:
+                control.rollback()
+                raise
+        finally:
+            control.close()
+        self.path = target
+        return target
+
+    def _apply_delta(self, source_db, target_db, sync_seq):
+        """Copy change-log rows above ``sync_seq`` between open writers."""
+        rows = source_db.execute(
+            'SELECT seq, table_name, key FROM storage_changes WHERE seq > ? ORDER BY seq',
+            (sync_seq,)).fetchall()
+        latest = sync_seq
+        for seq, table_name, key in rows:
+            latest = seq
+            table, pk, columns = next(
+                item for item in _DATA_TABLES if item[0] == table_name)
+            lookup_key = int(key) if key.lstrip('-').isdigit() else key
+            values = source_db.execute(
+                f'SELECT {pk}, {", ".join(columns)} FROM {table} WHERE {pk}=?',
+                (lookup_key,)).fetchone()
+            if values is None:
+                target_db.execute(f'DELETE FROM {table} WHERE {pk}=?', (lookup_key,))
+                continue
+            assignments = ', '.join(f'{column}=?' for column in columns)
+            target_db.execute(
+                f'INSERT INTO {table}({pk}, {", ".join(columns)}) '
+                f'VALUES ({", ".join("?" for _ in values)}) '
+                f'ON CONFLICT({pk}) DO UPDATE SET {assignments}',
+                tuple(values) + tuple(values[1:]))
+        # AUTOINCREMENT counters must never go backwards: a token issued on the
+        # source has to stay stale on the target.  sqlite_sequence's name
+        # column carries a UNIQUE index rather than a primary key, so it needs
+        # insert-or-ignore plus a monotone update instead of an upsert.
+        self._advance_sequences(source_db, target_db)
+        return latest
+
+    @staticmethod
+    def _advance_sequences(source_db, target_db):
+        # sqlite_sequence appears only after the first AUTOINCREMENT insert; a
+        # pool that has never issued a token simply has nothing to advance.
+        if not target_db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE name='sqlite_sequence'").fetchone():
+            return
+        for name, seq in source_db.execute('SELECT name, seq FROM sqlite_sequence'):
+            target_db.execute(
+                'INSERT OR IGNORE INTO sqlite_sequence(name, seq) VALUES(?,?)', (name, seq))
+            target_db.execute(
+                'UPDATE sqlite_sequence SET seq=? WHERE name=? AND seq<?', (seq, name, seq))
+
+    @staticmethod
+    def _finish_publish(control, state):
+        """Collapse a completed takeover back to the idle single-path state."""
+        target = state['target_path']
+        control.execute(
+            'UPDATE control SET current_path=?, target_path=NULL, state=?, sync_seq=0',
+            (target, 'idle'))
 
     @staticmethod
     def _reap_dead_sends(db):
