@@ -328,3 +328,121 @@ Already-effective target-only routes keep working even before the retry succeeds
 `EdgePublisher.forward(destination, payload)` first maps the address to its region slot and consults the **real** `device.lookup`; a destination outside the region or a lookup miss raises the existing `NoRoute`. It then resolves the slot's published identity and performs **one** short writer transaction that checks all three facts together — the matching table for `kind` (`leases` for `ordinary`, `window_leases` for `window`), the numeric `token`, and `expires > now` — and inserts the `sends` occupancy row. A mismatch raises `StaleEdgeRoute` without any UDP send; matching is never reduced to the numeric ticket, so an expired `ordinary#1` and a live `window#1` on the same reused slot are distinct identities and the old packet cannot reach the new window site. The send then runs outside the database lock using the port captured by the claim (it still completes if the lease expires first), the `sends` row is deleted in a `finally` cleanup, and send errors release the occupancy exactly as in `Delegator.forward`. A send held just before the local UDP call therefore still makes a same-token port change raise `RouteBusy` until the send returns; the in-flight payload reaches only the originally claimed port, and a later repoint directs new payloads to the new port.
 
 The edge scenarios are covered by `test_edge_routes.py` (managed-pool takeover with a reachability-based lost reply, the N=8/N=4096 compact expansion budgets, mixed allow/deny coverage, capacity refusal and the RouteBusy repoint path); the full suite runs with `python3 -B -m unittest`.
+
+## Replaceable UDP ingress: `udp_ingress.UdpIngress`
+
+`UdpIngress(listener, factory, *, max_active=2, max_waiting=32)` is a resident entry point for one prefix pool. The caller binds a non-connected loopback IPv4 UDP socket on `127.0.0.1` and hands it in; from a successful construction the ingress owns and finally closes it, and it keeps that exact binding (address and port) through every worker replacement and until `close`. `factory` is an argument-free, serializable callable that a real forked worker process calls to build a fresh `Delegator` (or anything with the same `parent`, `length` and `forward` attributes). The factory runs in the worker, never in the caller, and every replacement is expected to open the same pool and share the same clock. Use one ingress per pool.
+
+### Datagram format
+
+Each inbound datagram is `16-byte network-order IPv6 destination || payload`, where the payload is 1 to 1,200 bytes and is never split further. The ingress treats one raw datagram as one unit. A datagram shorter than 17 bytes, longer than 1,216 bytes, or whose destination lies outside the pool parent is dropped and counted as `invalid`; it never reaches dispatch. A burst of datagrams may be read by the kernel; datagrams still only in the kernel's receive queue are not guaranteed to survive `close`.
+
+### Dispatch, waiting and counters
+
+The delegation-length prefix of the destination is the unit of serialization: datagrams for the same slot wait for the previous call to return even when they carry different IPv6 addresses, while other slots dispatch as soon as an active-call slot is free. Waiting datagrams keep the order in which the ingress actually read them.
+
+`max_active` (2–8) caps the total calls (old and new worker together) that have not returned; `max_waiting` (1–128) caps datagrams that were read and accepted but not yet dispatched, including those carried across a replacement. Non-integer or boolean values raise `ValueError`, as do out-of-range values. When a free slot exists and no earlier accepted datagram of that slot is waiting, the current datagram dispatches directly even if the waiting queue is full. Otherwise it joins the queue, and if the queue is already at the limit the **current** datagram is dropped and counted as `overflow` while earlier ones stay. A read and accepted datagram that fits the limits is delivered exactly once unless its own `forward` call fails.
+
+Dispatch reuses the real `Delegator.forward` path: lease qualification, the actual socket send and the `sends` occupancy release happen in the worker when the call runs, so queueing never reserves a pool slot or fixes a port in advance. A `NoRoute` or a local `OSError` from the socket call counts as one `failed` and frees the prefix for the next call; it is never retried. The order and concurrency guarantees above concern datagrams received through this ingress only; direct `Delegator.forward` calls keep their original semantics.
+
+`status()` returns a dictionary with `worker_pid` (the currently approved worker, or `None` once it has exited), `queued` (accepted but not yet dispatched), `in_flight` (calls not yet returned, including an old worker finishing its last calls), `overflow`, `invalid` and `failed` (cumulative; they never reset on a replacement). Reading `status()` waits for neither candidate readiness nor a send and is safe while a replacement starts or a send hangs.
+
+### Replacement: `replace(factory)` and `WorkerNotReady`
+
+`replace(factory)` starts a candidate process and returns the new worker PID only after that candidate has called its factory successfully and is serving. Until that moment the old worker keeps serving; anything that was already read but not yet dispatched stays accepted. In the switch:
+
+- calls dispatched before the switch finish exactly once in the old worker;
+- every datagram not yet dispatched, and everything accepted afterwards, is dispatched only by the new worker (no waiting datagram is ever handed back to the old worker after a successful switch);
+- a waiting datagram whose prefix still has an old call pending is deferred in the new worker until that old call returns, then continues in original read order; other prefixes use the new worker immediately;
+- the old worker exits and is reaped after its last call returns.
+
+If the candidate factory raises or the candidate process exits before reporting ready, `replace` raises `WorkerNotReady` (imported from the same module). The old worker, its binding, its pending call and the waiting datagrams are untouched, and another `replace` may be attempted. Only serially started replacements are supported; the operator calls the next one after the previous old process's calls have returned. Failures of a running worker, of the ingress process, or of the host are outside the model; a hung call deliberately held by the application must be released before `close`.
+
+`close()` stops receiving, delivers every accepted datagram (including waiting ones), reaps the workers and then closes the listener socket. It must be called without a replacement in progress, and the caller must release any deliberately hung send.
+
+### Minimal runnable example
+
+```python
+import ipaddress
+import multiprocessing as mp
+import socket
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from delegation import Delegator
+from udp_ingress import UdpIngress, WorkerNotReady
+
+
+class SlowPool:
+    """Worker-side pool that pauses b'hold' after qualification, pre-send."""
+
+    def __init__(self, path, clock, gate):
+        self.delegator = Delegator(path, '2001:db8::/46', 48, clock)
+        self.gate = gate
+
+    @property
+    def parent(self):
+        return self.delegator.parent
+
+    @property
+    def length(self):
+        return self.delegator.length
+
+    def forward(self, destination, payload):
+        if payload == b'hold' and not self.gate.is_set():
+            self.gate.wait(30)
+        return self.delegator.forward(destination, payload)
+
+
+ctx = mp.get_context('fork')
+gate = ctx.Event()
+now = [1000]
+
+def factory():
+    return SlowPool(str(DB), lambda: now[0], gate)   # runs in the worker
+
+with TemporaryDirectory() as tmp:
+    DB = Path(tmp) / 'pool.db'
+    pool = Delegator(DB, '2001:db8::/46', 48, lambda: now[0])
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as office, \
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as branch:
+        office.bind(('127.0.0.1', 0)); office.settimeout(3)
+        branch.bind(('127.0.0.1', 0)); branch.settimeout(3)
+        pool.acquire('office', office.getsockname()[1], 300)
+        pool.acquire('branch', branch.getsockname()[1], 300)
+
+        upstream = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)  # sends upstream
+        listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        listener.bind(('127.0.0.1', 0))
+        ingress = UdpIngress(listener, factory, max_active=2, max_waiting=2)
+        port = listener.getsockname()[1]
+
+        def send(destination, payload):
+            upstream.sendto(ipaddress.IPv6Address(destination).packed + payload,
+                            ('127.0.0.1', port))
+
+        send('2001:db8::1', b'hold')                 # occupied office prefix
+        send('2001:db8::2', b'first')                # waits: same prefix
+        send('2001:db8::3', b'second')               # waits: same prefix
+        send('2001:db8::4', b'overflow')             # dropped, overflow + 1
+        send('2001:db8:1::1', b'branch-ok')          # other prefix still delivers
+        assert branch.recv(64) == b'branch-ok'
+
+        try:
+            new_pid = ingress.replace(factory)       # returns only when ready
+        except WorkerNotReady:
+            new_pid = ingress.replace(factory)       # old worker kept serving
+
+        assert ingress.status()['worker_pid'] == new_pid
+        gate.set()                                   # let the old hold finish
+        assert office.recv(64) == b'hold'             # old worker, once
+        assert office.recv(64) == b'first'            # new worker
+        assert office.recv(64) == b'second'           # new worker
+        assert ingress.status()['overflow'] == 1
+
+        ingress.close()                              # listener closed here too
+```
+
+The example's `replace` may raise `WorkerNotReady` if the candidate fails before reporting; retry with the same factory after fixing the cause. `status()['worker_pid']` changes only after a successful replacement, and counters such as `overflow` carry across.
+
+The ingress scenarios are covered by `test_udp_ingress.py`: the office hold with two waiting datagrams and one overflow, branch delivery while the queue is full, a `RouteBusy` port change against the held prefix, a candidate that dies before ready (old PID, queue and binding intact), a candidate paused before ready with branch still served by the old worker, a switch that returns with the old call pending, old/new ownership of `hold`/`first`/`second`, the old worker's exit, invalid datagrams, a controlled send error and a real loopback delivery afterwards. The full suite, including all existing regressions, runs with `python3 -B -m unittest`.
