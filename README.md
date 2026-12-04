@@ -446,3 +446,81 @@ with TemporaryDirectory() as tmp:
 The example's `replace` may raise `WorkerNotReady` if the candidate fails before reporting; retry with the same factory after fixing the cause. `status()['worker_pid']` changes only after a successful replacement, and counters such as `overflow` carry across.
 
 The ingress scenarios are covered by `test_udp_ingress.py`: the office hold with two waiting datagrams and one overflow, branch delivery while the queue is full, a `RouteBusy` port change against the held prefix, a candidate that dies before ready (old PID, queue and binding intact), a candidate paused before ready with branch still served by the old worker, a switch that returns with the old call pending, old/new ownership of `hold`/`first`/`second`, the old worker's exit, invalid datagrams, a controlled send error and a real loopback delivery afterwards. The full suite, including all existing regressions, runs with `python3 -B -m unittest`.
+
+## Local round-trip probes: `udp_probe.ProbeSite` and `udp_probe.ProbeRelay`
+
+`Delegator.forward` and `UdpIngress` deliver one datagram and return. A **probe** is a request/response round trip: the caller locates a site through the existing pool, the site runs one measurement and reports it back. `ProbeRelay` keeps the original call's answer even if its qualification worker process dies while the site is still measuring.
+
+`ProbeSite(listener, handle)` takes a caller-bound, unconnected `127.0.0.1` IPv4 UDP socket whose port is the site's lease port in the pool; from successful construction the adapter owns and finally closes it and starts receiving. `handle(payload)` gets the original business bytes (1–1,200) and returns the measurement (1–1,200 bytes), which may be unrelated to the request. Each admitted probe is measured exactly once: a retransmission of a completed request id replays the stored result, and one that arrives while the same measurement runs is ignored.
+
+`ProbeRelay(factory, *, max_active=4)` manages one round of probes for one pool. `factory` is an argument-free callable that a real forked worker process runs to build a fresh pool (`Delegator`, or anything with the same `parent`, `length` and probe/lease internals) on the **same** database and clock. The worker only qualifies the destination and selects the site port in a short SQLite writer transaction; the relay itself owns a per-probe reply socket and performs the UDP exchange, so no database lock ever spans the exchange or the site's measurement and a worker crash cannot lose an answer the site has already produced.
+
+```python
+import ipaddress, socket, tempfile, time
+from pathlib import Path
+
+from delegation import Delegator, NoRoute, RouteBusy
+from udp_probe import ProbeSite, ProbeRelay, ProbeBusy, ProbeTimeout
+
+now = [1000]
+with tempfile.TemporaryDirectory() as tmp:
+    db = Path(tmp) / 'pool.db'
+    pool = Delegator(db, '2001:db8::/46', 48, lambda: now[0])   # four sites
+
+    def bind(tenant):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(('127.0.0.1', 0))
+        pool.acquire(tenant, sock.getsockname()[1], 300)        # the lease port
+        return sock
+
+    office = bind('office'); branch = bind('branch')
+    site_office = ProbeSite(office, lambda payload: b'office:' + payload)
+    site_branch = ProbeSite(branch, lambda payload: b'branch:' + payload)
+
+    def factory():
+        return Delegator(db, '2001:db8::/46', 48, lambda: now[0])
+
+    relay = ProbeRelay(factory, max_active=4)
+    print(relay.probe('2001:db8::1', b'measure'))     # b'office:measure'
+    print(relay.probe('2001:db8:1::1', b'measure'))   # b'branch:measure'
+
+    # ProbeBusy: while max_active concurrent callers are still waiting on the
+    # same relay, a further call is refused rather than queued.  Retry it later
+    # (or raise max_active when the workload genuinely needs more parallelism).
+    try:
+        relay.probe('2001:db8::1', b'extra')
+    except ProbeBusy:
+        time.sleep(0.05)
+
+    # ProbeTimeout: no measurement before the call's own monotonic deadline.
+    try:
+        relay.probe('2001:db8::1', b'slow', timeout=0.3)
+    except ProbeTimeout:
+        pass
+
+    # NoRoute: destination outside the pool or no active lease at qualification.
+    try:
+        relay.probe('2001:db9::1', b'x')
+    except NoRoute:
+        pass
+
+    relay.close()          # reaps its worker, closes the caller's sockets
+    site_office.close(); site_branch.close()
+```
+
+### Qualification, occupancy and recovery
+
+Each probe claims its slot in the pool's authoritative database in the same short writer transaction that reads the active lease and picks its port, keyed by the probe's own request id and owned by the relay process (not the transient worker). The claim carries the call's monotonic deadline. While it is held:
+
+- the prefix stays occupied for that probe until the relay gets the result, reports `ProbeTimeout`, or returns a definite failure;
+- a same-port renewal still completes; an ordinary renewal that changes the port raises `RouteBusy`;
+- a new tenant skips the slot; if the lease expires first, `forward` and new probes both get `NoRoute`, but the original probe keeps waiting on the original site and never re-routes;
+- after the call finishes (or its deadline passes) the slot is releasable again.
+
+The claim survives the qualification worker exiting. `status()` returns a dict with `worker_pid` — the serving worker's PID, or `None` while none serves — and never waits for a replacement or a probe answer. A crashed worker is replaced automatically; qualifications that had not been decided are retried against the live leases, while a probe whose request may already have been sent is **not** re-sent, so the site measures it at most once and the original deadline is never restarted. Already-pending probes keep their own reply sockets, so another site's new probe is served by the replacement before the paused site finishes. Managed pools follow their control entry: a takeover moves the probe occupancy with the rest of the pool, and the waiting probe still answers.
+
+A local socket error seen before the datagram is handed to the kernel is reported unchanged and releases the occupancy; everything else that gets no answer by the deadline raises `ProbeTimeout` and frees the claim.
+
+### Rounds and limits
+
+One relay per pool per round, at most 128 admitted probes per round; a replaced relay with a fresh site listener starts the next round. `max_active` (2–8) caps probes not yet returned; exceeding it, or the 128-probe round limit, raises `ProbeBusy`. `timeout` is a finite number of seconds in `(0, 30]` measured per call on the monotonic clock. Bad arguments raise `ValueError`; both numeric parameters reject booleans. The scenario is covered by `test_udp_probe.py`, whose faults are injected with real site synchronization points and a real `os._exit` of the PID reported by `status()`, never through internal frames. The full suite runs with `python3 -B -m unittest`.

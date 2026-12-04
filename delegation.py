@@ -68,6 +68,10 @@ class StorageBusy(Exception):
     """A takeover is already running, or the candidate database is write-locked."""
 
 
+class _ProbeExpired(Exception):
+    """Internal: qualification detected the probe's own deadline had passed."""
+
+
 # Tables carrying pool state that a relocation must copy.  Each tuple is
 # (table, primary-key column, other columns...).
 _DATA_TABLES = (
@@ -76,6 +80,14 @@ _DATA_TABLES = (
     ('windows', 'id', ('start', 'end', 'block', 'fixed', 'activated',
                        'site0', 'port0', 'site1', 'port1')),
     ('window_leases', 'token', ('window_id', 'slot', 'tenant', 'port', 'expires')),
+    # Cross-process occupancy for a local round-trip probe.  ``pid`` is the
+    # relay process that owns the claim (not the transient qualification
+    # worker), so the claim survives worker replacement and is reaped only
+    # when the relay itself is gone.  ``deadline`` is a monotonic-clock
+    # instant: once it passes the slot is released even if the relay never
+    # speaks again.
+    ('probes', 'request_id', ('round', 'slot', 'token', 'port', 'pid',
+                              'deadline', 'state')),
 )
 
 
@@ -128,6 +140,19 @@ class Delegator:
                        'slot INTEGER NOT NULL, token INTEGER NOT NULL, port INTEGER NOT NULL, '
                        'pid INTEGER NOT NULL)')
             db.execute('CREATE INDEX IF NOT EXISTS idx_sends_slot ON sends(slot)')
+            # Cross-process occupancy for a local round-trip probe.  The row
+            # is the probe's claim on a slot: it blocks reassignment and port
+            # changes while the relay still awaits the site's measurement,
+            # even across worker-process replacement.  ``pid`` is the relay
+            # process (not the transient qualification worker); ``deadline``
+            # is a monotonic instant after which no caller can still accept
+            # the result, so the row may be reaped.
+            db.execute('CREATE TABLE IF NOT EXISTS probes ('
+                       'request_id TEXT PRIMARY KEY, round TEXT NOT NULL, '
+                       'slot INTEGER NOT NULL, token INTEGER NOT NULL, '
+                       'port INTEGER NOT NULL, pid INTEGER NOT NULL, '
+                       'deadline REAL NOT NULL, state TEXT NOT NULL)')
+            db.execute('CREATE INDEX IF NOT EXISTS idx_probes_slot ON probes(slot)')
             # Accepted maintenance windows.  ``block`` is the aligned two-slot
             # block base slot: fixed windows carry it from admission, movable
             # windows stay NULL until their first activation.
@@ -145,6 +170,7 @@ class Delegator:
                        'port INTEGER NOT NULL, expires INTEGER NOT NULL)')
             db.execute('CREATE INDEX IF NOT EXISTS idx_window_leases_window ON window_leases(window_id)')
             self._reap_dead_sends(db)
+            self._reap_dead_probes(db)
             self._expire(db, self.clock())
 
     # ------------------------------------------------------------------
@@ -773,6 +799,81 @@ class Delegator:
         for pid in dead:
             db.execute('DELETE FROM sends WHERE pid=?', (pid,))
 
+    @staticmethod
+    def _reap_dead_probes(db, now=None):
+        """Drop probe occupancy whose relay is gone or whose deadline passed.
+
+        A probe row is owned by the relay process that admitted the probe,
+        not by the transient qualification worker, so a worker crash alone
+        never releases it.  A passed monotonic deadline means no caller can
+        still accept the result, so the slot is free again.
+        """
+        if now is None:
+            now = time.monotonic()
+        dead_ids = []
+        for request_id, pid, deadline in db.execute(
+                'SELECT request_id, pid, deadline FROM probes'):
+            if deadline <= now:
+                dead_ids.append(request_id)
+                continue
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                dead_ids.append(request_id)
+            except PermissionError:
+                pass
+        for request_id in dead_ids:
+            db.execute('DELETE FROM probes WHERE request_id=?', (request_id,))
+
+    def _claim_probe(self, request_id, round_id, destination, owner_pid, deadline):
+        """Qualify one local probe and record its slot occupancy.
+
+        The route lookup and the occupancy insert happen in one short writer
+        transaction, so no other process can reassign the slot or change the
+        selected port between choosing the site and claiming it.  The row is
+        keyed by ``request_id``: a replacement worker that finds an existing
+        row knows an earlier worker may already have sent the request, so it
+        must not send it again (the site would measure twice).
+
+        Returns ``(slot, token, port, reused)``.
+        """
+        address = ipaddress.IPv6Address(destination)
+        if address not in self.parent:
+            raise NoRoute(destination)
+        slot = ((int(address) - int(self.parent.network_address))
+                // self.prefixes[0].num_addresses)
+        with self._writer() as db:
+            self._reap_dead_sends(db)
+            self._reap_dead_probes(db)
+            existing = db.execute(
+                'SELECT slot, token, port FROM probes WHERE request_id=?',
+                (request_id,)).fetchone()
+            if existing is not None:
+                return existing[0], existing[1], existing[2], True
+            if time.monotonic() >= deadline:
+                raise _ProbeExpired(request_id)
+            now = self.clock()
+            route = db.execute(
+                'SELECT token, port FROM leases WHERE slot=? AND expires > ? '
+                'UNION ALL '
+                'SELECT token, port FROM window_leases WHERE slot=? AND expires > ? '
+                'LIMIT 1', (slot, now, slot, now)).fetchone()
+            if route is None:
+                raise NoRoute(destination)
+            token, port = route
+            db.execute(
+                'INSERT INTO probes(request_id, round, slot, token, port, pid, '
+                'deadline, state) VALUES (?,?,?,?,?,?,?,?)',
+                (request_id, round_id, slot, token, port, owner_pid,
+                 deadline, 'claimed'))
+            return slot, token, port, False
+
+    def _release_probe(self, request_id):
+        """Release one probe's slot occupancy (idempotent)."""
+        with self._writer() as db:
+            self._reap_dead_probes(db)
+            db.execute('DELETE FROM probes WHERE request_id=?', (request_id,))
+
     # ------------------------------------------------------------------
     # Shared capacity judgement
     # ------------------------------------------------------------------
@@ -882,15 +983,22 @@ class Delegator:
             self._reap_dead_sends(db)
             now = self.clock()
             self._expire(db, now)
+            self._reap_dead_probes(db)
             old = db.execute('SELECT token, slot, port FROM leases WHERE tenant=?',
                              (tenant,)).fetchone()
             if old is not None and token == old[0]:
                 old_token, slot, old_port = old
                 # RouteBusy keeps its original precedence: when both the send
                 # occupancy and the capacity check fail, report RouteBusy and
-                # leave the old port and expiry untouched.
-                if port != old_port and db.execute(
-                        'SELECT 1 FROM sends WHERE slot=? LIMIT 1', (slot,)).fetchone():
+                # leave the old port and expiry untouched.  A probe awaiting
+                # its site's measurement holds the slot just like an in-flight
+                # send, so a port change while it waits is also RouteBusy; a
+                # same-port renewal still completes.
+                if port != old_port and (
+                        db.execute('SELECT 1 FROM sends WHERE slot=? LIMIT 1',
+                                   (slot,)).fetchone()
+                        or db.execute('SELECT 1 FROM probes WHERE slot=? LIMIT 1',
+                                      (slot,)).fetchone()):
                     raise RouteBusy(tenant)
                 expires = now + ttl
                 blocked_until, windows = self._snapshot(db, now)
@@ -924,6 +1032,11 @@ class Delegator:
             busy = {slot for (slot,) in db.execute('SELECT DISTINCT slot FROM sends')}
             busy.update(slot for (slot,) in db.execute('SELECT slot FROM leases'))
             busy.update(slot for (slot,) in db.execute('SELECT slot FROM window_leases'))
+            # A slot held by a probe is not assignable to a new tenant.  This
+            # governs only tenants other than the existing lease holder of
+            # that slot; the holder's own renewal path was handled above.
+            self._reap_dead_probes(db)
+            busy.update(slot for (slot,) in db.execute('SELECT slot FROM probes'))
             if all(slot in busy for slot in range(len(self.prefixes))):
                 raise NoPrefix(tenant)
             expires = now + ttl
@@ -1066,6 +1179,7 @@ class Delegator:
             self._reap_dead_sends(db)
             now = self.clock()
             self._expire(db, now)
+            self._reap_dead_probes(db)
             row = db.execute('SELECT start, end, block, fixed, activated, '
                              'site0, port0, site1, port1 FROM windows WHERE id=?',
                              (window_id,)).fetchone()
@@ -1085,6 +1199,7 @@ class Delegator:
 
             blocked_until, windows = self._snapshot(db, now)
             in_flight = {slot for (slot,) in db.execute('SELECT DISTINCT slot FROM sends')}
+            in_flight.update(slot for (slot,) in db.execute('SELECT slot FROM probes'))
             candidates = [block] if fixed else range(len(self.prefixes) // 2)
             chosen = None
             for candidate in candidates:
